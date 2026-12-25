@@ -66,19 +66,18 @@ export function SignalsLogView({ lang, signals, onResetStats }: SignalsLogViewPr
             <thead>
               <tr className="border-b border-slate-800 bg-slate-950/60 text-left text-slate-400">
                 <th className="px-4 py-3 font-semibold">Time</th>
-                <th className="px-4 py-3 font-semibold">Source</th>
                 <th className="px-4 py-3 font-semibold">Expiry</th>
                 <th className="px-4 py-3 font-semibold">Signal</th>
+                <th className="px-4 py-3 font-semibold">Strategy</th>
                 <th className="px-4 py-3 font-semibold">Conf</th>
-                <th className="px-4 py-3 font-semibold">Pattern</th>
                 <th className="px-4 py-3 text-right font-semibold">Result</th>
               </tr>
             </thead>
             <tbody>
               {signals.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-12 text-center font-sans text-sm text-slate-400">
-                    Abhi koi live signal nahi aaya. Scanner chalu karke chart open karein.
+                  <td colSpan={6} className="px-4 py-12 text-center font-sans text-sm text-slate-400">
+                    Abhi koi live signal nahi aaya. Pocket Option chart open karke scan chalu karein.
                   </td>
                 </tr>
               ) : (
@@ -92,9 +91,6 @@ export function SignalsLogView({ lang, signals, onResetStats }: SignalsLogViewPr
                         second: '2-digit',
                       })}
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3 font-sans text-slate-400">
-                      {sig.source}
-                    </td>
                     <td className="whitespace-nowrap px-4 py-3 text-slate-300">
                       {sig.timeframe}
                     </td>
@@ -105,10 +101,12 @@ export function SignalsLogView({ lang, signals, onResetStats }: SignalsLogViewPr
                     >
                       {sig.direction === 'CALL' ? 'UP / CALL' : 'DOWN / PUT'}
                     </td>
+                    <td className="whitespace-nowrap px-4 py-3 font-sans text-slate-200">
+                      {sig.strategyName || sig.reason}
+                    </td>
                     <td className="whitespace-nowrap px-4 py-3 text-slate-200">
                       {sig.confidence}%
                     </td>
-                    <td className="px-4 py-3 font-sans text-slate-400">{sig.reason}</td>
                     <td
                       className={`whitespace-nowrap px-4 py-3 text-right font-bold ${
                         sig.result === 'WIN'

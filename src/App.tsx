@@ -24,10 +24,12 @@ import { drawPipHudFrame, isPictureInPictureSupported } from './lib/pipPopup';
 import {
   BINARY_TIMEFRAMES,
   CandleTimeframeTracker,
-  evaluateTwoCandleWickReversal,
+  evaluateMultiStrategy,
+  getEntryWindowSeconds,
   scanCanvasForCandles,
   TIMEFRAME_SECONDS,
   type DetectedBox,
+  type EntryWindowPhase,
   type ScanRegion,
   type SignalRecord,
   type StrategyEvaluation,
@@ -37,20 +39,32 @@ import {
 
 type AppTab = 'scanner' | 'history';
 type SourceMode = 'idle' | 'screen' | 'camera' | 'upload';
-type CropPreset = 'full' | 'center' | 'right';
+type CropPreset = 'portrait' | 'landscape' | 'full';
 
-const STORAGE_SIGNALS_KEY = 'candlesense_live_binary_signals_v2';
+const STORAGE_SIGNALS_KEY = 'candlesense_live_binary_signals_v3';
 
+/**
+ * Tailored scan regions:
+ * - `portrait`: Pocket Option / Quotex mobile app (skips top header, bottom BUY/SELL bar, right axis)
+ * - `landscape`: Desktop/tablet web chart
+ * - `full`: Full chart frame
+ */
 const CROP_REGIONS: Record<CropPreset, ScanRegion> = {
-  full: { left: 0.04, top: 0.06, width: 0.90, height: 0.86 },
-  center: { left: 0.12, top: 0.14, width: 0.76, height: 0.72 },
-  right: { left: 0.34, top: 0.12, width: 0.62, height: 0.74 },
+  portrait: { left: 0.01, top: 0.19, width: 0.84, height: 0.53 },
+  landscape: { left: 0.06, top: 0.12, width: 0.80, height: 0.72 },
+  full: { left: 0.02, top: 0.08, width: 0.90, height: 0.82 },
 };
 
 const EMPTY_EVAL: StrategyEvaluation = {
   direction: 'WAIT',
   confidence: 0,
-  reason: 'Chart open karke scan shuru karein',
+  strategyName: 'Scanning',
+  reason: 'Waiting for chart candles…',
+  votes: [],
+  callScore: 0,
+  putScore: 0,
+  conflict: false,
+  marketRegime: 'RANGING',
   checks: {
     c2Red: false,
     c1Red: false,
@@ -69,6 +83,18 @@ const EMPTY_EVAL: StrategyEvaluation = {
   },
 };
 
+function sizeCanvasToSource(canvas: HTMLCanvasElement, srcW: number, srcH: number) {
+  if (srcW <= 0 || srcH <= 0) return;
+  const maxDim = 960;
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const targetW = Math.max(120, Math.round(srcW * scale));
+  const targetH = Math.max(120, Math.round(srcH * scale));
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+}
+
 function drawBoxesAndRegion(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -77,9 +103,9 @@ function drawBoxesAndRegion(
   region: ScanRegion
 ) {
   ctx.save();
-  ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
-  ctx.setLineDash([6, 4]);
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+  ctx.setLineDash([8, 5]);
+  ctx.lineWidth = 2;
   ctx.strokeRect(
     width * region.left,
     height * region.top,
@@ -90,13 +116,13 @@ function drawBoxesAndRegion(
 
   for (let i = 0; i < boxes.length; i += 1) {
     const box = boxes[i];
-    const isTargetPair = i === boxes.length - 2 || i === boxes.length - 3;
-    ctx.strokeStyle = isTargetPair ? '#facc15' : 'rgba(56, 189, 248, 0.7)';
-    ctx.lineWidth = isTargetPair ? 2 : 1;
-    ctx.strokeRect(box.x, box.topY, box.width, Math.max(1, box.bottomY - box.topY));
+    const isTarget = i >= boxes.length - 3 && i <= boxes.length - 2;
+    ctx.strokeStyle = isTarget ? '#facc15' : 'rgba(56, 189, 248, 0.75)';
+    ctx.lineWidth = isTarget ? 2.5 : 1.25;
+    ctx.strokeRect(box.x, box.topY, box.width, Math.max(2, box.bottomY - box.topY));
     ctx.fillStyle =
-      box.color === 'green' ? 'rgba(16, 185, 129, 0.16)' : 'rgba(239, 68, 68, 0.16)';
-    ctx.fillRect(box.x, box.bodyTopY, box.width, Math.max(1, box.bodyBottomY - box.bodyTopY));
+      box.color === 'green' ? 'rgba(16, 185, 129, 0.18)' : 'rgba(239, 68, 68, 0.18)';
+    ctx.fillRect(box.x, box.bodyTopY, box.width, Math.max(2, box.bodyBottomY - box.bodyTopY));
   }
   ctx.restore();
 }
@@ -104,9 +130,10 @@ function drawBoxesAndRegion(
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('scanner');
   const [sourceMode, setSourceMode] = useState<SourceMode>('idle');
-  const [cropPreset, setCropPreset] = useState<CropPreset>('center');
-  const [tfSelection, setTfSelection] = useState<TimeframeSelection>('auto');
+  const [cropPreset, setCropPreset] = useState<CropPreset>('portrait');
+  const [tfSelection, setTfSelection] = useState<TimeframeSelection>('1m');
   const [autoDetectedTf, setAutoDetectedTf] = useState<Timeframe | null>(null);
+  const [detectedTheme, setDetectedTheme] = useState<'light' | 'dark'>('light');
   const [scanning, setScanning] = useState(true);
   const [showBoxes, setShowBoxes] = useState(true);
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -119,14 +146,20 @@ export default function App() {
   const [detectedCount, setDetectedCount] = useState(0);
   const [uploadedType, setUploadedType] = useState<'video' | 'image' | null>(null);
   const [pulseKey, setPulseKey] = useState(0);
+
+  // Strict Pocket Option entry window state
+  const [entryPhase, setEntryPhase] = useState<EntryWindowPhase>('ENTRY_OPEN');
+  const [entrySecondsLeft, setEntrySecondsLeft] = useState(30);
+  const [candleSecondsLeft, setCandleSecondsLeft] = useState(60);
+  const [progressRatio, setProgressRatio] = useState(1);
+
   const [alertBanner, setAlertBanner] = useState<{
     direction: 'CALL' | 'PUT';
     timeframe: Timeframe;
+    strategyName: string;
     confidence: number;
     reason: string;
   } | null>(null);
-  const [remainingSec, setRemainingSec] = useState(0);
-  const [progressRatio, setProgressRatio] = useState(1);
 
   const [evaluation, setEvaluation] = useState<StrategyEvaluation>(EMPTY_EVAL);
   const [signals, setSignals] = useState<SignalRecord[]>(() => {
@@ -137,7 +170,7 @@ export default function App() {
         if (Array.isArray(parsed)) return parsed;
       }
     } catch {
-      // Ignore storage error
+      // Ignore
     }
     return [];
   });
@@ -162,15 +195,17 @@ export default function App() {
   const pipCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
   const trackerRef = useRef<CandleTimeframeTracker>(new CandleTimeframeTracker());
-  const lastSignalSignatureRef = useRef<string>('');
-  const lastFallbackBarKeyRef = useRef<string>('');
-  const alertTimeoutRef = useRef<number | null>(null);
+
+  // Tracks the locked bar index so a signal fires ONCE inside the valid entry window and clears on cutoff/next bar
+  const emittedBarKeyRef = useRef<string | null>(null);
+  const lastActiveBarKeyRef = useRef<string | null>(null);
+  const latestSignalDirRef = useRef<'CALL' | 'PUT' | 'WAIT'>('WAIT');
 
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_SIGNALS_KEY, JSON.stringify(signals.slice(0, 100)));
     } catch {
-      // Ignore storage quota errors
+      // Ignore
     }
   }, [signals]);
 
@@ -189,25 +224,25 @@ export default function App() {
     }
     imageRef.current = null;
     trackerRef.current.reset();
-    lastSignalSignatureRef.current = '';
-    lastFallbackBarKeyRef.current = '';
+    emittedBarKeyRef.current = null;
+    lastActiveBarKeyRef.current = null;
+    latestSignalDirRef.current = 'WAIT';
     setUploadedType(null);
     setDetectedCount(0);
     setAutoDetectedTf(null);
     setSourceMode('idle');
+    setAlertBanner(null);
     setEvaluation(EMPTY_EVAL);
   }, []);
 
   useEffect(() => {
-    return () => {
-      stopCapture();
-      if (alertTimeoutRef.current) window.clearTimeout(alertTimeoutRef.current);
-    };
+    return () => stopCapture();
   }, [stopCapture]);
 
   const emitSignal = useCallback(
     (
       direction: 'CALL' | 'PUT',
+      strategyName: string,
       confidence: number,
       reason: string,
       tf: Timeframe,
@@ -219,6 +254,7 @@ export default function App() {
         timestamp: now,
         timeframe: tf,
         source: sourceLabel,
+        strategyName,
         direction,
         confidence,
         reason,
@@ -227,42 +263,47 @@ export default function App() {
       };
       setSignals((prev) => [record, ...prev].slice(0, 100));
       setPulseKey((k) => k + 1);
-      setAlertBanner({ direction, timeframe: tf, confidence, reason });
-      if (alertTimeoutRef.current) window.clearTimeout(alertTimeoutRef.current);
-      alertTimeoutRef.current = window.setTimeout(() => setAlertBanner(null), 7000);
+      setAlertBanner({ direction, timeframe: tf, strategyName, confidence, reason });
+      latestSignalDirRef.current = direction;
 
       if (soundEnabled) playSignalAlert(direction);
       triggerHapticVibration(direction);
       if (notifEnabled) {
-        pushOsSignalNotification(direction, tf, confidence, reason);
+        pushOsSignalNotification(direction, tf, confidence, `${strategyName}: ${reason}`);
       }
     },
     [notifEnabled, soundEnabled]
   );
 
-  const settlePending = useCallback((closedCandle: { open: number; close: number }, now: number) => {
-    setSignals((prev) => {
-      let changed = false;
-      const next = prev.map((sig) => {
-        if (sig.result !== 'PENDING' || now < sig.settleAt) return sig;
-        changed = true;
-        if (closedCandle.close === closedCandle.open) {
-          return { ...sig, result: 'DRAW' as const };
-        }
-        if (sig.direction === 'CALL') {
+  const settlePending = useCallback(
+    (closedCandle: { open: number; close: number }, candleCount: number, now: number) => {
+      // Guard against bogus losses from noisy/partial frames (require >= 6 detected candles)
+      if (candleCount < 6) return;
+
+      setSignals((prev) => {
+        let changed = false;
+        const next = prev.map((sig) => {
+          if (sig.result !== 'PENDING' || now < sig.settleAt) return sig;
+          changed = true;
+          if (closedCandle.close === closedCandle.open) {
+            return { ...sig, result: 'DRAW' as const };
+          }
+          if (sig.direction === 'CALL') {
+            return {
+              ...sig,
+              result: closedCandle.close > closedCandle.open ? ('WIN' as const) : ('LOSS' as const),
+            };
+          }
           return {
             ...sig,
-            result: closedCandle.close > closedCandle.open ? ('WIN' as const) : ('LOSS' as const),
+            result: closedCandle.close < closedCandle.open ? ('WIN' as const) : ('LOSS' as const),
           };
-        }
-        return {
-          ...sig,
-          result: closedCandle.close < closedCandle.open ? ('WIN' as const) : ('LOSS' as const),
-        };
+        });
+        return changed ? next : prev;
       });
-      return changed ? next : prev;
-    });
-  }, []);
+    },
+    []
+  );
 
   const handleToggleNotifications = useCallback(async () => {
     const res = await requestSignalNotificationPermission();
@@ -270,14 +311,14 @@ export default function App() {
       setNotifEnabled(true);
       setCaptureError(null);
     } else if (res === 'unsupported') {
-      setCaptureError('Is browser me OS notification support nahi hai — Sound aur Vibration chalu rahenge.');
+      setCaptureError('OS notification unsupported — sound & vibration active.');
     } else {
       setNotifEnabled(false);
-      setCaptureError('Notification permission blocked hai. Browser settings me allow karein.');
+      setCaptureError('Notification permission blocked. Allow notifications in Android Chrome settings.');
     }
   }, []);
 
-  // 1. Live Screen Capture (Primary)
+  // 1. Live Screen Capture (auto-selects portrait/landscape crop preset from stream dimensions!)
   const startScreenScan = useCallback(async () => {
     stopCapture();
     setCaptureError(null);
@@ -285,42 +326,45 @@ export default function App() {
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
       setCaptureError(
-        'Is Android browser me direct Screen Share support nahi hai. Niche "Camera Scan" ya "Recording / Photo" se apna binary chart scan karein.'
+        'Direct Screen Share not supported in this browser. Use Camera Scan or Recording / Photo upload.'
       );
       return;
     }
 
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 10, max: 15 } },
+        video: { frameRate: { ideal: 8, max: 12 } },
         audio: false,
       });
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
-      track.addEventListener('ended', () => {
-        stopCapture();
-      });
+      track.addEventListener('ended', () => stopCapture());
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
+        if (videoRef.current.videoHeight > videoRef.current.videoWidth) {
+          setCropPreset('portrait');
+        } else {
+          setCropPreset('landscape');
+        }
       }
       setSourceMode('screen');
       setScanning(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setCaptureError(`Screen capture start nahi hua (${msg}). Camera ya Recording upload try karein.`);
+      setCaptureError(`Screen capture failed (${msg}). Try Camera Scan or Recording / Photo.`);
     }
   }, [stopCapture]);
 
-  // 2. Rear Camera Scan (Works on every Android phone & Huawei!)
+  // 2. Rear Camera Scan
   const startCameraScan = useCallback(async () => {
     stopCapture();
     setCaptureError(null);
     setPipMessage(null);
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCaptureError('Camera access uplabdh nahi hai. Recording / Photo upload use karein.');
+      setCaptureError('Camera access unavailable.');
       return;
     }
 
@@ -337,16 +381,48 @@ export default function App() {
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
+        setCropPreset('full');
       }
       setSourceMode('camera');
       setScanning(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setCaptureError(`Camera permission nahi mili (${msg}). Settings me camera allow karein.`);
+      setCaptureError(`Camera permission denied (${msg}).`);
     }
   }, [stopCapture]);
 
-  // 3. Upload saved Screen Recording or Screenshot
+  // 3. Screenshot or Screen-Recording Upload (instant real analysis on Pocket Option screenshots!)
+  const analyzeStaticImage = useCallback(
+    (img: HTMLImageElement, preset: CropPreset) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      sizeCanvasToSource(canvas, img.naturalWidth, img.naturalHeight);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const region = CROP_REGIONS[preset];
+      const scanned = scanCanvasForCandles(canvas, region);
+      setDetectedTheme(scanned.theme);
+      setDetectedCount(scanned.boxes.length);
+
+      if (showBoxes) {
+        drawBoxesAndRegion(ctx, canvas.width, canvas.height, scanned.boxes, region);
+      }
+
+      if (scanned.candles.length >= 3) {
+        const res = evaluateMultiStrategy(scanned.candles);
+        setEvaluation(res);
+      } else {
+        setEvaluation({
+          ...EMPTY_EVAL,
+          reason: 'Kam candles detect hui — Scan Area switch karke dekhein',
+        });
+      }
+    },
+    [showBoxes]
+  );
+
   const handleFileUpload = useCallback(
     (file: File | null) => {
       if (!file) return;
@@ -361,41 +437,13 @@ export default function App() {
         const img = new Image();
         img.onload = () => {
           imageRef.current = img;
+          const autoPreset: CropPreset =
+            img.naturalHeight > img.naturalWidth ? 'portrait' : 'landscape';
+          setCropPreset(autoPreset);
           setUploadedType('image');
           setSourceMode('upload');
           setScanning(true);
-          const canvas = canvasRef.current;
-          if (!canvas) return;
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (!ctx) return;
-          ctx.fillStyle = '#09101d';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
-          const drawW = img.width * scale;
-          const drawH = img.height * scale;
-          ctx.drawImage(img, (canvas.width - drawW) / 2, (canvas.height - drawH) / 2, drawW, drawH);
-
-          const region = CROP_REGIONS[cropPreset];
-          const scanned = scanCanvasForCandles(canvas, region);
-          setDetectedCount(scanned.boxes.length);
-          if (showBoxes) {
-            drawBoxesAndRegion(ctx, canvas.width, canvas.height, scanned.boxes, region);
-          }
-
-          if (scanned.candles.length >= 2) {
-            const c2 = scanned.candles[scanned.candles.length - 2];
-            const c1 = scanned.candles[scanned.candles.length - 1];
-            const res = evaluateTwoCandleWickReversal(c2, c1);
-            setEvaluation(res);
-            if (res.direction === 'CALL' || res.direction === 'PUT') {
-              emitSignal(res.direction, res.confidence, res.reason, activeTf, 'Screenshot');
-            }
-          } else {
-            setEvaluation({
-              ...EMPTY_EVAL,
-              reason: 'Candles clear nahi mili — Crop region badal kar dekhein',
-            });
-          }
+          window.setTimeout(() => analyzeStaticImage(img, autoPreset), 50);
         };
         img.src = url;
       } else if (file.type.startsWith('video/')) {
@@ -406,69 +454,57 @@ export default function App() {
           videoRef.current.srcObject = null;
           videoRef.current.src = url;
           videoRef.current.loop = true;
+          videoRef.current.onloadedmetadata = () => {
+            if (!videoRef.current) return;
+            setCropPreset(
+              videoRef.current.videoHeight > videoRef.current.videoWidth
+                ? 'portrait'
+                : 'landscape'
+            );
+          };
           videoRef.current.play().catch(() => {});
         }
       } else {
-        setCaptureError('Sirf MP4/WebM screen recording ya PNG/JPG screenshot upload karein.');
+        setCaptureError('Please upload a PNG/JPG screenshot or MP4/WebM screen recording.');
       }
     },
-    [activeTf, cropPreset, emitSignal, showBoxes, stopCapture]
+    [analyzeStaticImage, stopCapture]
   );
 
-  // Real-time Pixel-Reading & Auto-Timeframe Engine
+  // Re-run analysis when user switches Scan Area preset on an uploaded screenshot
+  useEffect(() => {
+    if (sourceMode === 'upload' && uploadedType === 'image' && imageRef.current) {
+      analyzeStaticImage(imageRef.current, cropPreset);
+    }
+  }, [analyzeStaticImage, cropPreset, sourceMode, uploadedType]);
+
+  // Continuous live frame scanner + Pocket Option fixed-expiry entry-window scheduler
   useEffect(() => {
     if (sourceMode === 'idle') return;
+    if (sourceMode === 'upload' && uploadedType === 'image') return;
 
     const timer = window.setInterval(() => {
+      const video = videoRef.current;
       const canvas = canvasRef.current;
-      if (!canvas) return;
+      if (!video || !canvas || video.readyState < 2) return;
+
+      sizeCanvasToSource(canvas, video.videoWidth, video.videoHeight);
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
 
+      // Draw full native-aspect video frame (ZERO black letterboxing!)
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
       const region = CROP_REGIONS[cropPreset];
-
-      if (sourceMode === 'upload' && uploadedType === 'image' && imageRef.current) {
-        const img = imageRef.current;
-        ctx.fillStyle = '#09101d';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
-        const drawW = img.width * scale;
-        const drawH = img.height * scale;
-        ctx.drawImage(img, (canvas.width - drawW) / 2, (canvas.height - drawH) / 2, drawW, drawH);
-        const scanned = scanCanvasForCandles(canvas, region);
-        setDetectedCount(scanned.boxes.length);
-        if (showBoxes) {
-          drawBoxesAndRegion(ctx, canvas.width, canvas.height, scanned.boxes, region);
-        }
-        return;
-      }
-
-      const video = videoRef.current;
-      if (!video || video.readyState < 2) return;
-
-      ctx.fillStyle = '#09101d';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      const scale = Math.min(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
-      const drawW = video.videoWidth * scale;
-      const drawH = video.videoHeight * scale;
-      ctx.drawImage(video, (canvas.width - drawW) / 2, (canvas.height - drawH) / 2, drawW, drawH);
-
       const scanned = scanCanvasForCandles(canvas, region);
+      setDetectedTheme(scanned.theme);
       setDetectedCount(scanned.boxes.length);
 
       if (showBoxes) {
         drawBoxesAndRegion(ctx, canvas.width, canvas.height, scanned.boxes, region);
       }
 
-      if (!scanning || scanned.candles.length < 3) {
-        if (scanned.candles.length < 3) {
-          setEvaluation({
-            ...EMPTY_EVAL,
-            reason: 'Chart candles dhundh raha hai… Crop frame set karein',
-          });
-        }
-        return;
-      }
+      if (!scanning) return;
 
       const now = Date.now();
       const observed = trackerRef.current.observe(scanned.candles, now);
@@ -476,51 +512,83 @@ export default function App() {
         setAutoDetectedTf(observed.detected);
       }
 
-      const effectiveTf =
+      const effectiveTf: Timeframe =
         tfSelection === 'auto' ? observed.detected ?? autoDetectedTf ?? '1m' : tfSelection;
-      const tfMs = TIMEFRAME_SECONDS[effectiveTf] * 1000;
+      const tfSec = TIMEFRAME_SECONDS[effectiveTf];
+      const tfMs = tfSec * 1000;
+      const entryWindowSec = getEntryWindowSeconds(effectiveTf);
 
-      // Update countdown synchronized to observed candle birth or clock boundary
-      const elapsed =
-        tfSelection === 'auto' && observed.detected
-          ? (now - trackerRef.current.getLastBirthTime()) % tfMs
-          : now % tfMs;
-      const remMs = Math.max(0, tfMs - elapsed);
-      setRemainingSec(Math.ceil(remMs / 1000));
-      setProgressRatio(remMs / tfMs);
+      // Compute exact Pocket Option candle clock (synchronized to visual candle birth or clock boundary)
+      const useVisualClock = tfSelection === 'auto' && observed.detected !== null;
+      const elapsedMs = useVisualClock
+        ? (now - trackerRef.current.getLastBirthTime()) % tfMs
+        : now % tfMs;
+      const elapsedSec = elapsedMs / 1000;
+      const candleRemSec = Math.max(0, tfSec - elapsedSec);
+      const entryRemSec = Math.max(0, entryWindowSec - elapsedSec);
 
-      const closedPrev = scanned.candles[scanned.candles.length - 3];
-      const closedLast = scanned.candles[scanned.candles.length - 2];
+      const phase: EntryWindowPhase = elapsedSec < entryWindowSec ? 'ENTRY_OPEN' : 'CUTOFF';
+      setEntryPhase(phase);
+      setCandleSecondsLeft(candleRemSec);
+      setEntrySecondsLeft(entryRemSec);
+      setProgressRatio(
+        phase === 'ENTRY_OPEN'
+          ? entryRemSec / entryWindowSec
+          : candleRemSec / Math.max(1, tfSec - entryWindowSec)
+      );
 
-      // Always keep live rule check updated cleanly
-      const liveEval = evaluateTwoCandleWickReversal(closedPrev, closedLast);
-      setEvaluation(liveEval);
+      const barKey = useVisualClock
+        ? `${effectiveTf}:v:${Math.floor(trackerRef.current.getLastBirthTime() / 1000)}`
+        : `${effectiveTf}:c:${Math.floor(now / tfMs)}`;
 
-      // Non-repainting candle-close trigger: either visual new candle birth OR timeframe boundary tick
-      const barIndex = Math.floor(now / tfMs);
-      const fallbackKey = `${sourceMode}:${effectiveTf}:${barIndex}`;
-      const shouldConfirmClose =
-        observed.newCandleClosed ||
-        (tfSelection !== 'auto' && fallbackKey !== lastFallbackBarKeyRef.current);
+      // When a NEW candle starts, immediately clear the previous candle's signal!
+      if (barKey !== lastActiveBarKeyRef.current) {
+        lastActiveBarKeyRef.current = barKey;
+        latestSignalDirRef.current = 'WAIT';
+        setAlertBanner(null);
 
-      if (shouldConfirmClose) {
-        lastFallbackBarKeyRef.current = fallbackKey;
-        settlePending(closedLast, now);
-
-        const sigHash = `${effectiveTf}:${closedPrev.color}:${closedLast.color}:${Math.round(closedLast.low)}:${Math.round(closedLast.high)}`;
-        if (
-          (liveEval.direction === 'CALL' || liveEval.direction === 'PUT') &&
-          sigHash !== lastSignalSignatureRef.current
-        ) {
-          lastSignalSignatureRef.current = sigHash;
-          const srcLabel =
-            sourceMode === 'screen'
-              ? 'Screen'
-              : sourceMode === 'camera'
-              ? 'Camera'
-              : 'Video';
-          emitSignal(liveEval.direction, liveEval.confidence, liveEval.reason, effectiveTf, srcLabel);
+        if (scanned.candles.length >= 6) {
+          const closedLast = scanned.candles[scanned.candles.length - 2];
+          settlePending(closedLast, scanned.candles.length, now);
         }
+      }
+
+      // When past the Pocket Option 30s cutoff (second half of 1m candle), clear actionable banner immediately
+      if (phase === 'CUTOFF') {
+        setAlertBanner(null);
+        latestSignalDirRef.current = 'WAIT';
+      }
+
+      if (scanned.candles.length < 4) {
+        setEvaluation({
+          ...EMPTY_EVAL,
+          reason: `Chart candles dhundh raha hai (${scanned.candles.length} mila)… Scan Area check karein`,
+        });
+        return;
+      }
+
+      // Exclude the actively forming rightmost candle when evaluating strategies
+      const closedCandles = scanned.candles.slice(0, -1);
+      const evalResult = evaluateMultiStrategy(closedCandles);
+      setEvaluation(evalResult);
+
+      // Fire signal strictly ONCE inside the valid ENTRY_OPEN window (never late / never after cutoff!)
+      if (
+        phase === 'ENTRY_OPEN' &&
+        (evalResult.direction === 'CALL' || evalResult.direction === 'PUT') &&
+        emittedBarKeyRef.current !== barKey
+      ) {
+        emittedBarKeyRef.current = barKey;
+        const srcLabel =
+          sourceMode === 'screen' ? 'Screen' : sourceMode === 'camera' ? 'Camera' : 'Video';
+        emitSignal(
+          evalResult.direction,
+          evalResult.strategyName,
+          evalResult.confidence,
+          evalResult.reason,
+          effectiveTf,
+          srcLabel
+        );
       }
     }, 300);
 
@@ -537,25 +605,33 @@ export default function App() {
     uploadedType,
   ]);
 
-  // Keep Picture-in-Picture offscreen canvas fresh
+  // Keep Picture-in-Picture floating popup synced in real time
   useEffect(() => {
     if (!pipCanvasRef.current) return;
     drawPipHudFrame(pipCanvasRef.current, {
       scanning: sourceMode !== 'idle' && scanning,
       timeframeLabel: timeframeBadge,
+      entryPhase: sourceMode === 'idle' ? 'ENTRY_OPEN' : entryPhase,
+      entrySecondsLeft,
+      candleSecondsLeft,
       signalDirection: evaluation.direction,
+      strategyName: evaluation.strategyName,
       signalReason: evaluation.reason,
       confidence: evaluation.confidence,
-      remainingSeconds: remainingSec,
       progressRatio,
+      detectedCount,
       signals,
     });
   }, [
+    candleSecondsLeft,
+    detectedCount,
+    entryPhase,
+    entrySecondsLeft,
     evaluation.confidence,
     evaluation.direction,
     evaluation.reason,
+    evaluation.strategyName,
     progressRatio,
-    remainingSec,
     scanning,
     signals,
     sourceMode,
@@ -575,9 +651,7 @@ export default function App() {
     }
 
     if (!isPictureInPictureSupported()) {
-      setPipMessage(
-        'Is browser me OS floating popup supported nahi hai. Alert bell on rakhein — signal aate hi sound + vibration notification milega.'
-      );
+      setPipMessage('Floating PiP is not supported in this browser. Turn on Alerts for OS signal banners.');
       return;
     }
 
@@ -589,11 +663,15 @@ export default function App() {
       drawPipHudFrame(pCanvas, {
         scanning: sourceMode !== 'idle' && scanning,
         timeframeLabel: timeframeBadge,
+        entryPhase: sourceMode === 'idle' ? 'ENTRY_OPEN' : entryPhase,
+        entrySecondsLeft,
+        candleSecondsLeft,
         signalDirection: evaluation.direction,
+        strategyName: evaluation.strategyName,
         signalReason: evaluation.reason,
         confidence: evaluation.confidence,
-        remainingSeconds: remainingSec,
         progressRatio,
+        detectedCount,
         signals,
       });
       const stream = pCanvas.captureStream(5);
@@ -603,14 +681,18 @@ export default function App() {
       setPipActive(true);
       pVideo.addEventListener('leavepictureinpicture', () => setPipActive(false), { once: true });
     } catch {
-      setPipMessage('Floating popup open nahi hua — Alert bell on rakhein taaki signal notification turant mile.');
+      setPipMessage('Popup blocked. Turn on Alerts for live sound + vibration notifications.');
     }
   }, [
+    candleSecondsLeft,
+    detectedCount,
+    entryPhase,
+    entrySecondsLeft,
     evaluation.confidence,
     evaluation.direction,
     evaluation.reason,
+    evaluation.strategyName,
     progressRatio,
-    remainingSec,
     scanning,
     signals,
     sourceMode,
@@ -628,15 +710,14 @@ export default function App() {
 
   const cycleTimeframe = () => {
     const all: TimeframeSelection[] = ['auto', ...BINARY_TIMEFRAMES];
-    const idx = all.indexOf(tfSelection);
-    setTfSelection(all[(idx + 1) % all.length]);
+    setTfSelection(all[(all.indexOf(tfSelection) + 1) % all.length]);
   };
 
-  const { checks } = evaluation;
+  const activeEntrySec = getEntryWindowSeconds(activeTf);
 
   return (
     <div className="min-h-screen bg-[#070b14] text-slate-100">
-      {/* Hidden capture & PiP elements */}
+      {/* Hidden capture & PiP media nodes */}
       <video ref={videoRef} playsInline muted className="hidden" aria-hidden="true" />
       <canvas ref={pipCanvasRef} width={440} height={260} className="hidden" aria-hidden="true" />
       <video ref={pipVideoRef} playsInline muted className="hidden" aria-hidden="true" />
@@ -646,36 +727,35 @@ export default function App() {
         accept="video/*,image/*"
         className="hidden"
         onChange={(e) => {
-          const file = e.target.files?.[0] ?? null;
-          handleFileUpload(file);
+          handleFileUpload(e.target.files?.[0] ?? null);
           e.target.value = '';
         }}
       />
 
-      {/* Live On-The-Spot Signal Popup Toast */}
+      {/* Instant In-App Signal Alert Popup */}
       {alertBanner && (
         <div
           role="alert"
           aria-live="assertive"
           className={`fixed inset-x-3 top-[72px] z-50 mx-auto flex max-w-md items-center justify-between gap-3 rounded-2xl border px-4 py-3.5 shadow-2xl backdrop-blur-md ${
             alertBanner.direction === 'CALL'
-              ? 'border-emerald-300/60 bg-emerald-700/95 text-white'
-              : 'border-red-300/60 bg-red-700/95 text-white'
+              ? 'border-emerald-300/65 bg-emerald-700/95 text-white'
+              : 'border-red-300/65 bg-red-700/95 text-white'
           }`}
         >
           <div className="min-w-0">
-            <div className="font-mono-tabular text-[11px] font-bold tracking-[0.06em] text-white/85">
-              LIVE SIGNAL · {alertBanner.timeframe} · {alertBanner.confidence}%
+            <div className="font-mono-tabular text-[11px] font-bold tracking-[0.05em] text-white/85">
+              {alertBanner.strategyName} · {alertBanner.timeframe} · {alertBanner.confidence}%
             </div>
             <div className="mt-0.5 text-xl font-extrabold leading-tight">
               {alertBanner.direction === 'CALL' ? 'UP / CALL ↑' : 'DOWN / PUT ↓'}
             </div>
-            <div className="truncate text-xs text-white/85">{alertBanner.reason}</div>
+            <div className="truncate text-xs text-white/90">{alertBanner.reason}</div>
           </div>
           <button
             type="button"
             onClick={() => setAlertBanner(null)}
-            aria-label="Close signal alert"
+            aria-label="Dismiss signal"
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-black/25 text-white hover:bg-black/40"
           >
             <X className="h-4 w-4" />
@@ -683,9 +763,9 @@ export default function App() {
         </div>
       )}
 
-      {/* Top Bar — 3 zones */}
+      {/* Top Bar — 3 clean zones */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070b14]/95 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between gap-4 px-4 sm:gap-8 sm:px-5">
+        <div className="mx-auto flex h-16 max-w-[1160px] items-center justify-between gap-4 px-4 sm:gap-8 sm:px-5">
           <a
             href="#top"
             onClick={(e) => {
@@ -697,7 +777,7 @@ export default function App() {
             CandleSense AI
           </a>
 
-          <nav className="flex items-center gap-5 text-sm font-medium sm:gap-6" aria-label="Main navigation">
+          <nav className="flex items-center gap-5 text-sm font-medium sm:gap-6" aria-label="Primary">
             <button
               type="button"
               onClick={() => setActiveTab('scanner')}
@@ -737,10 +817,10 @@ export default function App() {
         </div>
       </header>
 
-      <main id="top" className="mx-auto max-w-[1200px] px-4 py-5 sm:px-5 sm:py-6">
+      <main id="top" className="mx-auto max-w-[1160px] px-4 py-5 sm:px-5 sm:py-6">
         {activeTab === 'scanner' && (
           <div className="space-y-4">
-            {/* Android-First Action Bar */}
+            {/* Compact Android Controls Card */}
             <section className="rounded-2xl border border-slate-800 bg-[#0c1322] p-3.5 sm:p-4">
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1.3fr_1fr_1fr]">
                 <button
@@ -783,13 +863,13 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Binary Expiry Timeframe Strip (Scrollable on Android) */}
+              {/* Binary Expiry Selector */}
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-800/80 pt-3">
                 <div className="flex max-w-full items-center gap-1 overflow-x-auto pb-0.5">
                   <button
                     type="button"
                     onClick={() => setTfSelection('auto')}
-                    className={`font-mono-tabular shrink-0 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    className={`font-mono-tabular shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
                       tfSelection === 'auto'
                         ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
                         : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
@@ -813,16 +893,14 @@ export default function App() {
                   ))}
                 </div>
 
-                {/* Essential Controls Only */}
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={handleToggleNotifications}
-                    aria-label="Enable OS signal notifications"
-                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap ${
                       notifEnabled
                         ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
-                        : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                        : 'border-slate-700 bg-slate-900 text-slate-300'
                     }`}
                   >
                     {notifEnabled ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
@@ -832,8 +910,8 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setSoundEnabled((s) => !s)}
-                    aria-label={soundEnabled ? 'Mute sound alerts' : 'Enable sound alerts'}
-                    className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-slate-200 hover:bg-slate-800"
+                    aria-label="Toggle alert sound"
+                    className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-slate-200"
                   >
                     {soundEnabled ? <Volume2 className="h-4 w-4 text-emerald-300" /> : <VolumeX className="h-4 w-4 text-slate-500" />}
                   </button>
@@ -841,7 +919,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setShowBoxes((v) => !v)}
-                    aria-label="Toggle detected candle boxes"
+                    aria-label="Toggle candle boxes"
                     className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap ${
                       showBoxes
                         ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
@@ -856,7 +934,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={stopCapture}
-                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-red-400/40 bg-red-500/15 px-2.5 text-xs font-semibold text-red-200 hover:bg-red-500/25"
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-red-400/40 bg-red-500/15 px-2.5 text-xs font-semibold text-red-200"
                     >
                       <Square className="h-3 w-3" />
                       Stop
@@ -865,27 +943,33 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Crop preset row only shown while scanning live */}
+              {/* Pocket Option Crop & Entry Rule Strip */}
               {sourceMode !== 'idle' && (
-                <div className="mt-2.5 flex items-center gap-2 border-t border-slate-800/80 pt-2.5 text-xs">
-                  <span className="text-slate-400">Scan Area:</span>
-                  {(['full', 'center', 'right'] as CropPreset[]).map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => setCropPreset(p)}
-                      className={`rounded-md px-2.5 py-1 font-medium capitalize transition-colors ${
-                        cropPreset === p
-                          ? 'bg-slate-700 text-white'
-                          : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-                      }`}
-                    >
-                      {p}
-                    </button>
-                  ))}
-                  <span className="font-mono-tabular ml-auto text-[11px] text-slate-400">
-                    {timeframeBadge}
-                  </span>
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-400">Scan Area:</span>
+                    {([
+                      ['portrait', 'Portrait App'],
+                      ['landscape', 'Landscape'],
+                      ['full', 'Full'],
+                    ] as [CropPreset, string][]).map(([preset, label]) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setCropPreset(preset)}
+                        className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                          cropPreset === preset
+                            ? 'bg-slate-700 text-white'
+                            : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="font-mono-tabular text-[11px] text-slate-400">
+                    {detectedTheme === 'light' ? 'Light theme' : 'Dark theme'} · Entry window: first {activeEntrySec}s of {activeTf}
+                  </div>
                 </div>
               )}
 
@@ -901,47 +985,47 @@ export default function App() {
               )}
             </section>
 
-            {/* Live Chart Capture Viewport */}
+            {/* Live Native-Aspect Viewport */}
             <div
               ref={stageRef}
-              className="relative overflow-hidden rounded-2xl border border-slate-800 bg-[#09101d]"
+              className="relative flex min-h-[340px] items-center justify-center overflow-hidden rounded-2xl border border-slate-800 bg-[#09101d]"
             >
               <canvas
                 ref={canvasRef}
-                width={1200}
-                height={520}
-                className={`block h-[340px] w-full object-contain sm:h-[460px] ${
-                  sourceMode === 'idle' ? 'opacity-20' : 'opacity-100'
+                width={960}
+                height={540}
+                className={`block max-h-[68vh] w-auto max-w-full ${
+                  sourceMode === 'idle' ? 'opacity-10' : 'opacity-100'
                 }`}
                 aria-label="Live binary chart scan canvas"
               />
 
-              {/* Clean Empty State when no live stream is active yet */}
               {sourceMode === 'idle' && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
                   <MonitorUp className="h-10 w-10 text-emerald-400" aria-hidden="true" />
                   <h1 className="mt-3 text-lg font-bold text-white sm:text-xl">
-                    Binary Chart Scanner Ready
+                    Pocket Option &amp; Binary AI Scanner
                   </h1>
                   <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-300 sm:text-sm">
-                    Upar <strong>Start Screen Scan</strong> dabayein (ya Android phone ke liye{' '}
-                    <strong>Camera Scan</strong> / <strong>Recording</strong>). Chart load hote hi running candle ka timeframe auto-detect hoga aur 2-candle wick reversal signal popup/notification turant aayega.
+                    <strong>Start Screen Scan</strong> dabao → Pocket Option open karo → <strong>Float Popup</strong> dabao. Light &amp; dark theme dono detect honge. Har {activeTf} candle ke first <strong>{activeEntrySec}s ENTRY OPEN</strong> me hi signal milega — cutoff ke baad automatic <strong>NO TRADE</strong> aur next candle par auto-clear.
                   </p>
                 </div>
               )}
 
-              {/* Live Draggable HUD only while scanning */}
               {sourceMode !== 'idle' && (
                 <FloatingOverlayHUD
                   enabled={true}
                   scanning={scanning}
                   timeframe={timeframeBadge}
+                  entryPhase={entryPhase}
+                  entrySecondsLeft={entrySecondsLeft}
+                  candleSecondsLeft={candleSecondsLeft}
                   signalDirection={evaluation.direction}
+                  strategyName={evaluation.strategyName}
                   signalReason={evaluation.reason}
                   confidence={evaluation.confidence}
                   pulseKey={pulseKey}
                   signals={signals}
-                  remainingSeconds={remainingSec}
                   progressRatio={progressRatio}
                   containerRef={stageRef}
                   onToggleScanning={() => setScanning((s) => !s)}
@@ -952,45 +1036,82 @@ export default function App() {
               )}
             </div>
 
-            {/* Compact Live Rule Verification (only shown while live chart is loaded) */}
+            {/* Active Multi-Strategy Engine Breakdown */}
             {sourceMode !== 'idle' && (
-              <section className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <section className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <div className="rounded-xl border border-slate-800 bg-[#0c1322] p-4">
-                  <div className="mb-2 text-xs font-semibold text-emerald-300">
-                    Bullish · UP / CALL Check
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-semibold text-white">
+                      Multi-Strategy Confluence
+                    </h2>
+                    <span className="font-mono-tabular text-[11px] text-slate-400">
+                      {evaluation.marketRegime}
+                    </span>
                   </div>
-                  <ul className="font-mono-tabular space-y-1 text-xs">
-                    <RuleRow label="C-2 RED" pass={checks.c2Red} />
-                    <RuleRow
-                      label={`C-2 lower wick (${(checks.c2LowerRatio * 100).toFixed(0)}%)`}
-                      pass={checks.c2LowerWick}
-                    />
-                    <RuleRow label="C-1 RED" pass={checks.c1Red} />
-                    <RuleRow
-                      label={`C-1 lower wick (${(checks.c1LowerRatio * 100).toFixed(0)}%)`}
-                      pass={checks.c1LowerWick}
-                    />
-                    <RuleRow label="low[-2] > low[-1]" pass={checks.decreasingLows} />
-                  </ul>
+
+                  {evaluation.votes.length === 0 ? (
+                    <p className="mt-2.5 text-xs text-slate-400">
+                      6 strategies live monitor ho rahi hain (Wick Reversal, Pin Bar, Engulfing, Doji Breakout, 3-Bar Momentum, Support/Resistance Bounce).
+                    </p>
+                  ) : (
+                    <ul className="mt-2.5 space-y-1.5 text-xs">
+                      {evaluation.votes.map((vote) => (
+                        <li
+                          key={vote.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-100">{vote.name}</div>
+                            <div className="truncate text-[11px] text-slate-400">{vote.reason}</div>
+                          </div>
+                          <span
+                            className={`font-mono-tabular shrink-0 font-bold ${
+                              vote.direction === 'CALL' ? 'text-emerald-300' : 'text-red-300'
+                            }`}
+                          >
+                            {vote.direction === 'CALL' ? 'CALL ↑' : 'PUT ↓'}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
 
                 <div className="rounded-xl border border-slate-800 bg-[#0c1322] p-4">
-                  <div className="mb-2 text-xs font-semibold text-red-300">
-                    Bearish · DOWN / PUT Check
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-semibold text-white">
+                      Entry Timing &amp; Consensus
+                    </h2>
+                    <span
+                      className={`font-mono-tabular text-[11px] font-bold ${
+                        entryPhase === 'ENTRY_OPEN' ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {entryPhase === 'ENTRY_OPEN' ? 'ENTRY OPEN' : 'CUTOFF'}
+                    </span>
                   </div>
-                  <ul className="font-mono-tabular space-y-1 text-xs">
-                    <RuleRow label="C-2 GREEN" pass={checks.c2Green} />
-                    <RuleRow
-                      label={`C-2 upper wick (${(checks.c2UpperRatio * 100).toFixed(0)}%)`}
-                      pass={checks.c2UpperWick}
-                    />
-                    <RuleRow label="C-1 GREEN" pass={checks.c1Green} />
-                    <RuleRow
-                      label={`C-1 upper wick (${(checks.c1UpperRatio * 100).toFixed(0)}%)`}
-                      pass={checks.c1UpperWick}
-                    />
-                    <RuleRow label="high[-2] < high[-1]" pass={checks.increasingHighs} />
-                  </ul>
+                  <div className="font-mono-tabular mt-3 grid grid-cols-3 gap-2 text-center">
+                    <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                      <div className="text-[10px] text-slate-400">CALL Score</div>
+                      <div className="mt-0.5 text-base font-bold text-emerald-300">
+                        {evaluation.callScore}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                      <div className="text-[10px] text-slate-400">PUT Score</div>
+                      <div className="mt-0.5 text-base font-bold text-red-300">
+                        {evaluation.putScore}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                      <div className="text-[10px] text-slate-400">Candles</div>
+                      <div className="mt-0.5 text-base font-bold text-white">{detectedCount}</div>
+                    </div>
+                  </div>
+                  <p className="mt-2.5 text-[11.5px] leading-relaxed text-slate-400">
+                    Fixed expiry rule: <strong>{activeTf}</strong> candle ke pehle{' '}
+                    <strong>{activeEntrySec}s</strong> me hi signal trigger hoga. Cutoff ke baad trade rolling (1m30s+) rokne ke liye signal auto-clear ho jata hai.
+                  </p>
                 </div>
               </section>
             )}
@@ -1003,21 +1124,10 @@ export default function App() {
       </main>
 
       <footer className="mt-8 border-t border-slate-800/80 py-5">
-        <div className="mx-auto max-w-[1200px] px-4 text-center text-xs text-slate-400">
+        <div className="mx-auto max-w-[1160px] px-4 text-center text-xs text-slate-400">
           Educational signal tool only. Binary options trading involves high risk. No profit is guaranteed.
         </div>
       </footer>
     </div>
-  );
-}
-
-function RuleRow({ label, pass }: { label: string; pass: boolean }) {
-  return (
-    <li className="flex items-center justify-between gap-2 text-slate-300">
-      <span>{label}</span>
-      <span className={pass ? 'font-semibold text-emerald-300' : 'text-slate-500'}>
-        {pass ? 'PASS' : '—'}
-      </span>
-    </li>
   );
 }
