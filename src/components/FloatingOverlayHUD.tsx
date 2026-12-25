@@ -20,6 +20,8 @@ interface FloatingOverlayHUDProps {
   onSwitchTimeframe: () => void;
   onOpenPip?: () => void;
   pipActive?: boolean;
+  chartVisible?: boolean;
+  detectedCount?: number;
 }
 
 const RING_RADIUS = 23;
@@ -49,6 +51,8 @@ export function FloatingOverlayHUD({
   onSwitchTimeframe,
   onOpenPip,
   pipActive,
+  chartVisible = true,
+  detectedCount = 0,
 }: FloatingOverlayHUDProps) {
   const overlayRef = useRef<HTMLElement | null>(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -207,12 +211,20 @@ export function FloatingOverlayHUD({
           className={`rounded-full border px-2 py-0.5 text-[9.5px] font-bold tracking-[0.05em] whitespace-nowrap ${
             !scanning
               ? 'border-slate-400/35 bg-slate-500/15 text-slate-300'
+              : !chartVisible
+              ? 'border-amber-400/45 bg-amber-500/15 text-amber-200'
               : entryPhase === 'ENTRY_OPEN'
               ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-300'
               : 'border-amber-400/45 bg-amber-500/15 text-amber-200'
           }`}
         >
-          {!scanning ? 'PAUSED' : entryPhase === 'ENTRY_OPEN' ? 'ENTRY OPEN' : 'CUTOFF · WAIT'}
+          {!scanning
+            ? 'PAUSED'
+            : !chartVisible
+            ? `CHART OFF (${detectedCount})`
+            : entryPhase === 'ENTRY_OPEN'
+            ? 'CHART ON · OPEN'
+            : 'CHART ON · CUTOFF'}
         </span>
         <span className="font-mono-tabular truncate text-[10.5px] font-semibold text-slate-300">
           {timeframe}

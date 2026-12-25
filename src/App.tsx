@@ -12,6 +12,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { AndroidApkView } from './components/AndroidApkView';
 import { FloatingOverlayHUD } from './components/FloatingOverlayHUD';
 import { SignalsLogView } from './components/SignalsLogView';
 import {
@@ -45,7 +46,7 @@ import {
   type TimeframeSelection,
 } from './lib/strategy';
 
-type AppTab = 'scanner' | 'history';
+type AppTab = 'scanner' | 'history' | 'apk';
 type SourceMode = 'idle' | 'screen' | 'camera' | 'upload';
 type CropPreset = 'portrait' | 'landscape' | 'full';
 
@@ -954,19 +955,19 @@ export default function App() {
 
       {/* Top Bar — 3 clean zones */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070b14]/95 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-[1160px] items-center justify-between gap-4 px-4 sm:gap-8 sm:px-5">
+        <div className="mx-auto flex h-16 max-w-[1160px] items-center justify-between gap-2 px-3 sm:gap-8 sm:px-5">
           <a
             href="#top"
             onClick={(e) => {
               e.preventDefault();
               setActiveTab('scanner');
             }}
-            className="whitespace-nowrap shrink-0 text-[16px] font-bold tracking-tight text-white sm:text-[17px]"
+            className="whitespace-nowrap shrink-0 text-[15px] font-bold tracking-tight text-white sm:text-[17px]"
           >
             CandleSense AI
           </a>
 
-          <nav className="flex items-center gap-5 text-sm font-medium sm:gap-6" aria-label="Primary">
+          <nav className="flex items-center gap-3 text-[13px] font-medium sm:gap-6 sm:text-sm" aria-label="Primary">
             <button
               type="button"
               onClick={() => setActiveTab('scanner')}
@@ -988,6 +989,17 @@ export default function App() {
               }`}
             >
               History
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('apk')}
+              className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors ${
+                activeTab === 'apk'
+                  ? 'border-emerald-400 text-white'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              APK
             </button>
           </nav>
 
@@ -1209,6 +1221,39 @@ export default function App() {
               )}
             </section>
 
+            {/* Live CHART ON / CHART OFF Confirmation Banner */}
+            {sourceMode !== 'idle' && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs font-semibold sm:text-sm ${
+                  detectedCount >= 4
+                    ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-100'
+                    : 'border-amber-400/40 bg-amber-500/12 text-amber-100'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                      detectedCount >= 4
+                        ? 'animate-pulse bg-emerald-400'
+                        : 'bg-amber-400'
+                    }`}
+                  />
+                  <span>
+                    {detectedCount >= 4
+                      ? 'CHART ON · ચાર્ટ દેખાય છે — લાઈવ સ્કેન ચાલુ છે!'
+                      : 'CHART OFF · ચાર્ટ દેખાતો નથી — ચાર્ટ સામે લાવો અથવા Area બદલો'}
+                  </span>
+                </div>
+                <span className="font-mono-tabular text-[11px] opacity-90">
+                  {detectedCount >= 4
+                    ? `${detectedCount} bars (${greenCount}G/${redCount}R) · ${detectedTheme === 'light' ? 'Light' : 'Dark'}`
+                    : `${detectedCount} bars`}
+                </span>
+              </div>
+            )}
+
             {/* Live Native-Aspect Viewport */}
             <div
               ref={stageRef}
@@ -1256,6 +1301,8 @@ export default function App() {
                   onSwitchTimeframe={cycleTimeframe}
                   onOpenPip={handleTogglePip}
                   pipActive={pipActive}
+                  chartVisible={detectedCount >= 4}
+                  detectedCount={detectedCount}
                 />
               )}
             </div>
@@ -1347,6 +1394,8 @@ export default function App() {
         {activeTab === 'history' && (
           <SignalsLogView lang="hi" signals={signals} onResetStats={handleResetStats} />
         )}
+
+        {activeTab === 'apk' && <AndroidApkView />}
       </main>
 
       <footer className="mt-8 border-t border-slate-800/80 py-5">

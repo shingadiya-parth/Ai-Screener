@@ -83,10 +83,10 @@ export function drawPipHudFrame(canvas: HTMLCanvasElement, snap: PipHudSnapshot)
     : !snap.scanning
     ? 'PAUSED'
     : !snap.chartVisible
-    ? 'CHART NOT FOUND'
+    ? 'CHART OFF'
     : snap.entryPhase === 'ENTRY_OPEN'
-    ? 'READING · ENTRY OPEN'
-    : 'READING · CUTOFF';
+    ? 'CHART ON · OPEN'
+    : 'CHART ON · CUTOFF';
 
   const stateBg = !snap.sourceActive || !snap.scanning
     ? 'rgba(148, 163, 184, 0.2)'
@@ -496,10 +496,10 @@ export function updateDocPipWindow(els: DocPipElements, snap: PipHudSnapshot): v
     : !snap.scanning
     ? 'PAUSED'
     : !snap.chartVisible
-    ? 'CHART NOT FOUND'
+    ? 'CHART OFF'
     : snap.entryPhase === 'ENTRY_OPEN'
-    ? 'READING · OPEN'
-    : 'READING · CUTOFF';
+    ? 'CHART ON · OPEN'
+    : 'CHART ON · CUTOFF';
 
   els.statusBadge.textContent = stateLabel;
   if (!snap.sourceActive || !snap.scanning) {
