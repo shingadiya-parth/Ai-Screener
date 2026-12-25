@@ -1,0 +1,6 @@
+{
+  "name": "CandleSense AI — Firefox Extension Studio",
+  "description": "Manifest V3 Firefox WebExtension (Android & Huawei compatible) featuring visual pixel-reading 2-candle wick reversal detection, dark glassmorphism HUD overlay, live chart simulator, and one-click ZIP export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

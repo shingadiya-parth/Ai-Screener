@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "CandleSense AI",
+  "version": "1.0.0",
+  "description": "Educational visual 2-candle wick reversal monitor for Quotex-style charts. Signal-only demo mode with no auto-trading.",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://market-qx.trade/*",
+    "https://*.market-qx.trade/*",
+    "https://qxbroker.com/*",
+    "https://*.qxbroker.com/*"
+  ],
+  "action": {
+    "default_title": "CandleSense AI",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://market-qx.trade/en/trade*",
+        "https://market-qx.trade/*/trade*",
+        "https://qxbroker.com/*/trade*",
+        "https://*.qxbroker.com/*/trade*"
+      ],
+      "css": [
+        "overlay.css"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "candlesense-ai@local.extension",
+      "strict_min_version": "113.0"
+    },
+    "gecko_android": {
+      "strict_min_version": "113.0"
+    }
+  }
+}

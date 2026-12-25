@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CandleSense AI</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="cs-popup" aria-label="CandleSense AI Extension Controls">
+      <!-- Header with Inline SVG Logo -->
+      <header class="cs-popup-header">
+        <div class="cs-popup-brand">
+          <svg
+            class="cs-popup-logo"
+            viewBox="0 0 36 36"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+          >
+            <rect width="36" height="36" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.5" />
+            <line x1="12" y1="7" x2="12" y2="29" stroke="#ef4444" stroke-width="2" stroke-linecap="round" />
+            <rect x="8.5" y="11" width="7" height="10" rx="1.8" fill="#ef4444" />
+            <line x1="24" y1="9" x2="24" y2="29" stroke="#10b981" stroke-width="2" stroke-linecap="round" />
+            <rect x="20.5" y="13" width="7" height="11" rx="1.8" fill="#10b981" />
+          </svg>
+          <div>
+            <h1 class="cs-popup-title">CandleSense AI</h1>
+            <p class="cs-popup-sub">2-Candle Wick Reversal Monitor</p>
+          </div>
+        </div>
+        <span class="cs-demo-badge" aria-label="Demo mode only">DEMO</span>
+      </header>
+
+      <!-- Active Tab Status Notice -->
+      <div id="cs-conn-note" class="cs-conn-note" role="status" hidden>
+        Open a supported Quotex-style trading tab to attach the live chart scanner. Settings are still saved locally.
+      </div>
+
+      <!-- Controls Card -->
+      <section class="cs-card" aria-labelledby="cs-controls-heading">
+        <h2 id="cs-controls-heading" class="cs-section-title">Scanner Controls</h2>
+
+        <div class="cs-control-row">
+          <div>
+            <div class="cs-control-label">Enable Overlay</div>
+            <div class="cs-control-hint">Show floating HUD on trading chart</div>
+          </div>
+          <button
+            id="cs-toggle-enabled"
+            class="cs-switch"
+            type="button"
+            role="switch"
+            aria-checked="true"
+            aria-label="Enable CandleSense AI overlay"
+          ></button>
+        </div>
+
+        <div class="cs-control-row">
+          <div>
+            <div class="cs-control-label">Timeframe</div>
+            <div class="cs-control-hint">Candle-close confirmation interval</div>
+          </div>
+          <div class="cs-segmented" role="group" aria-label="Select chart timeframe">
+            <button
+              id="cs-tf-5s"
+              class="cs-seg-btn"
+              type="button"
+              data-tf="5s"
+              aria-pressed="false"
+            >
+              5s
+            </button>
+            <button
+              id="cs-tf-1m"
+              class="cs-seg-btn"
+              type="button"
+              data-tf="1m"
+              aria-pressed="true"
+            >
+              1m
+            </button>
+          </div>
+        </div>
+
+        <div class="cs-btn-row">
+          <button
+            id="cs-scan-btn"
+            class="cs-btn cs-btn-stop"
+            type="button"
+            aria-live="polite"
+          >
+            Stop Scanning
+          </button>
+          <button
+            id="cs-reset-btn"
+            class="cs-btn cs-btn-danger-ghost"
+            type="button"
+            aria-label="Reset accuracy statistics"
+          >
+            Reset Stats
+          </button>
+        </div>
+
+        <div id="cs-reset-confirm" class="cs-reset-bar" role="alert" hidden>
+          <span>Clear all recorded signals and accuracy stats?</span>
+          <div class="cs-reset-actions">
+            <button id="cs-reset-cancel" class="cs-mini-btn" type="button">Cancel</button>
+            <button id="cs-reset-yes" class="cs-mini-btn cs-mini-btn-danger" type="button">Clear</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Accuracy Summary -->
+      <section class="cs-card" aria-labelledby="cs-accuracy-heading">
+        <h2 id="cs-accuracy-heading" class="cs-section-title">Accuracy Summary</h2>
+        <div class="cs-summary-grid">
+          <div class="cs-stat">
+            <div id="cs-stat-rate" class="cs-stat-val">--%</div>
+            <div class="cs-stat-label">Win Rate</div>
+          </div>
+          <div class="cs-stat">
+            <div id="cs-stat-wins" class="cs-stat-val cs-stat-val-win">0</div>
+            <div class="cs-stat-label">Wins</div>
+          </div>
+          <div class="cs-stat">
+            <div id="cs-stat-losses" class="cs-stat-val cs-stat-val-loss">0</div>
+            <div class="cs-stat-label">Losses</div>
+          </div>
+          <div class="cs-stat">
+            <div id="cs-stat-total" class="cs-stat-val">0</div>
+            <div class="cs-stat-label">Total</div>
+          </div>
+        </div>
+        <div class="cs-live-status-bar">
+          <span>Status: <strong id="cs-live-status">SCANNING</strong></span>
+          <span>Signal: <strong id="cs-live-signal">WAIT / NEUTRAL</strong></span>
+        </div>
+      </section>
+
+      <!-- Last 10 Signals Table -->
+      <section class="cs-card" aria-labelledby="cs-history-heading">
+        <h2 id="cs-history-heading" class="cs-section-title">Last 10 Signals</h2>
+        <div class="cs-table-wrap">
+          <table class="cs-table" aria-label="Last 10 recorded paper signals">
+            <thead>
+              <tr>
+                <th scope="col">Time</th>
+                <th scope="col">TF</th>
+                <th scope="col">Signal</th>
+                <th scope="col">Conf</th>
+                <th scope="col">Result</th>
+              </tr>
+            </thead>
+            <tbody id="cs-signals-body">
+              <tr>
+                <td colspan="5" class="cs-empty-cell">No signals logged yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Mandatory Compliance & Risk Disclaimer -->
+      <footer class="cs-disclaimer">
+        This tool is for educational and research purposes only. Trading binary options involves high risk. No profit is guaranteed. Always test on a demo account.
+      </footer>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

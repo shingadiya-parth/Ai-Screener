@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --surface-canvas: #070b14;
+    --surface-panel: #0d1424;
+    --surface-elevated: #141e33;
+    --border-hairline: rgba(148, 163, 184, 0.14);
+  }
+
+  html,
+  body {
+    background-color: var(--surface-canvas);
+    color: #f1f5f9;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono-tabular {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.hud-glass {
+  background: linear-gradient(155deg, rgba(11, 18, 32, 0.90) 0%, rgba(6, 10, 20, 0.94) 100%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  box-shadow:
+    0 20px 50px rgba(0, 0, 0, 0.58),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.hud-signal-call {
+  border-color: rgba(16, 185, 129, 0.5) !important;
+  box-shadow:
+    0 20px 50px rgba(0, 0, 0, 0.6),
+    0 0 28px rgba(16, 185, 129, 0.22),
+    inset 0 1px 0 rgba(167, 243, 208, 0.16);
+}
+
+.hud-signal-put {
+  border-color: rgba(239, 68, 68, 0.5) !important;
+  box-shadow:
+    0 20px 50px rgba(0, 0, 0, 0.6),
+    0 0 28px rgba(239, 68, 68, 0.22),
+    inset 0 1px 0 rgba(254, 202, 202, 0.16);
+}
+
+@keyframes cs-pulse-once {
+  0% { transform: scale(1); }
+  35% { transform: scale(1.028); }
+  100% { transform: scale(1); }
+}
+
+.hud-pulse {
+  animation: cs-pulse-once 0.72s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hud-pulse {
+    animation: none;
+  }
+}
