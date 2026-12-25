@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   Camera,
+  ClipboardPaste,
   MonitorUp,
   PictureInPicture2,
   ScanSearch,
@@ -184,6 +185,11 @@ export default function App() {
   });
   const [uploadedType, setUploadedType] = useState<'video' | 'image' | null>(null);
   const [pulseKey, setPulseKey] = useState(0);
+  const [autoPasteEnabled, setAutoPasteEnabled] = useState(false);
+  const [isAndroidDevice] = useState(() =>
+    typeof navigator !== 'undefined' ? /Android/i.test(navigator.userAgent) : false
+  );
+  const lastClipSigRef = useRef<string>('');
 
   // Strict Pocket Option entry window state
   const [entryPhase, setEntryPhase] = useState<EntryWindowPhase>('ENTRY_OPEN');
@@ -483,7 +489,7 @@ export default function App() {
 
   // 3. Screenshot or Screen-Recording Upload (instant real analysis on Pocket Option screenshots!)
   const analyzeStaticImage = useCallback(
-    (img: HTMLImageElement, preset: CropPreset) => {
+    (img: HTMLImageElement, preset: CropPreset, fireAlert = false) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       sizeCanvasToSource(canvas, img.naturalWidth, img.naturalHeight);
@@ -507,18 +513,21 @@ export default function App() {
       if (scanned.candles.length >= 3) {
         const res = evaluateMultiStrategy(scanned.candles);
         setEvaluation(res);
+        if (fireAlert && (res.direction === 'CALL' || res.direction === 'PUT')) {
+          emitSignal(res.direction, res.strategyName, res.confidence, res.reason, activeTf, 'Screenshot');
+        }
       } else {
         setEvaluation({
           ...EMPTY_EVAL,
-          reason: 'Kam candles detect hui — Scan Area switch karke dekhein',
+          reason: 'ચાર્ટમાં ઓછી કેન્ડલ દેખાય છે — Area બદલીને જુઓ',
         });
       }
     },
-    [showBoxes]
+    [activeTf, emitSignal, showBoxes]
   );
 
   const handleFileUpload = useCallback(
-    (file: File | null) => {
+    (file: File | null, sourceLabel: 'upload' | 'paste' = 'upload') => {
       if (!file) return;
       stopCapture();
       setCaptureError(null);
@@ -537,7 +546,10 @@ export default function App() {
           setUploadedType('image');
           setSourceMode('upload');
           setScanning(true);
-          window.setTimeout(() => analyzeStaticImage(img, autoPreset), 50);
+          window.setTimeout(() => analyzeStaticImage(img, autoPreset, true), 50);
+          if (sourceLabel === 'paste') {
+            setPipMessage('Screenshot તરત સ્કેન થઈ ગયો!');
+          }
         };
         img.src = url;
       } else if (file.type.startsWith('video/')) {
@@ -559,11 +571,89 @@ export default function App() {
           videoRef.current.play().catch(() => {});
         }
       } else {
-        setCaptureError('Please upload a PNG/JPG screenshot or MP4/WebM screen recording.');
+        setCaptureError('કૃપા કરીને PNG/JPG સ્ક્રીનશૉટ અથવા MP4/WebM સ્ક્રીન રેકોર્ડિંગ અપલોડ કરો.');
       }
     },
     [analyzeStaticImage, stopCapture]
   );
+
+  // 4. Instant 1-Tap Clipboard Screenshot Scanner (works on Android Chrome with zero APK!)
+  const handlePasteFromClipboard = useCallback(
+    async (silent = false) => {
+      if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+        if (!silent) {
+          setCaptureError(
+            'આ બ્રાઉઝરમાં 1-Tap Paste ઉપલબ્ધ નથી — કીબોર્ડમાંથી Paste કરો અથવા Recording / Photo બટનથી સ્ક્રીનશૉટ પસંદ કરો.'
+          );
+        }
+        return;
+      }
+
+      try {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith('image/'));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            const sig = `${imgType}:${blob.size}`;
+            if (silent && sig === lastClipSigRef.current) {
+              return;
+            }
+            lastClipSigRef.current = sig;
+            const ext = imgType.split('/')[1] || 'png';
+            const file = new File([blob], `chart-paste.${ext}`, { type: imgType });
+            handleFileUpload(file, 'paste');
+            return;
+          }
+        }
+        if (!silent) {
+          setCaptureError(
+            'ક્લિપબોર્ડમાં કોઈ સ્ક્રીનશૉટ નથી. Pocket Option માં સ્ક્રીનશૉટ લો → Copy દબાવો → અહીં Paste Chart દબાવો.'
+          );
+        }
+      } catch {
+        if (!silent) {
+          setCaptureError(
+            'Clipboard વાંચવાની પરમિશન મળી નથી. Chrome માં Allow Paste દબાવો અથવા Recording / Photo થી સ્ક્રીનશૉટ લો.'
+          );
+        }
+      }
+    },
+    [handleFileUpload]
+  );
+
+  // Global paste event (Ctrl+V / Android keyboard paste)
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            handleFileUpload(file, 'paste');
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [handleFileUpload]);
+
+  // Optional Auto-Paste when returning from Pocket Option to CandleSense AI
+  useEffect(() => {
+    if (!autoPasteEnabled) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void handlePasteFromClipboard(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [autoPasteEnabled, handlePasteFromClipboard]);
 
   // Re-run analysis when user switches Scan Area preset on an uploaded screenshot
   useEffect(() => {
@@ -1021,46 +1111,75 @@ export default function App() {
       <main id="top" className="mx-auto max-w-[1160px] px-4 py-5 sm:px-5 sm:py-6">
         {activeTab === 'scanner' && (
           <div className="space-y-4">
-            {/* Compact Android Controls Card */}
+            {/* Compact Android-First Controls Card */}
             <section className="rounded-2xl border border-slate-800 bg-[#0c1322] p-3.5 sm:p-4">
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1.3fr_1fr_1fr]">
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 <button
                   type="button"
-                  onClick={startScreenScan}
-                  className={`flex min-h-[50px] items-center justify-center gap-2 rounded-xl border px-4 text-sm font-semibold transition-colors ${
-                    sourceMode === 'screen'
-                      ? 'border-emerald-400/60 bg-emerald-600 text-white'
-                      : 'border-emerald-500/40 bg-emerald-600/20 text-emerald-100 hover:bg-emerald-600/35'
-                  }`}
+                  onClick={() => void handlePasteFromClipboard(false)}
+                  className="flex min-h-[50px] items-center justify-center gap-2 rounded-xl border border-emerald-400/50 bg-emerald-600 px-3 text-sm font-bold text-white transition-colors hover:bg-emerald-500"
                 >
-                  <MonitorUp className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  Start Screen Scan
+                  <ClipboardPaste className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Paste Chart</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={startCameraScan}
-                  className={`flex min-h-[50px] items-center justify-center gap-2 rounded-xl border px-4 text-sm font-semibold transition-colors ${
+                  className={`flex min-h-[50px] items-center justify-center gap-2 rounded-xl border px-3 text-sm font-semibold transition-colors ${
                     sourceMode === 'camera'
                       ? 'border-sky-400/60 bg-sky-600 text-white'
-                      : 'border-slate-700 bg-slate-900 text-slate-100 hover:bg-slate-800'
+                      : 'border-sky-500/40 bg-sky-600/20 text-sky-100 hover:bg-sky-600/35'
                   }`}
                 >
                   <Camera className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  Camera Scan
+                  <span>Camera Scan</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className={`flex min-h-[50px] items-center justify-center gap-2 rounded-xl border px-4 text-sm font-semibold transition-colors ${
+                  className={`flex min-h-[50px] items-center justify-center gap-2 rounded-xl border px-3 text-sm font-semibold transition-colors ${
                     sourceMode === 'upload'
                       ? 'border-amber-400/60 bg-amber-600 text-white'
                       : 'border-slate-700 bg-slate-900 text-slate-100 hover:bg-slate-800'
                   }`}
                 >
                   <Upload className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  Recording / Photo
+                  <span>Video / Photo</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={startScreenScan}
+                  className={`flex min-h-[50px] items-center justify-center gap-2 rounded-xl border px-3 text-sm font-semibold transition-colors ${
+                    sourceMode === 'screen'
+                      ? 'border-emerald-400/60 bg-emerald-600 text-white'
+                      : isAndroidDevice
+                      ? 'border-slate-800 bg-slate-950/70 text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                      : 'border-emerald-500/40 bg-emerald-600/20 text-emerald-100 hover:bg-emerald-600/35'
+                  }`}
+                >
+                  <MonitorUp className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{isAndroidDevice ? 'Screen (PC)' : 'Start Screen Scan'}</span>
+                </button>
+              </div>
+
+              {/* Quick Android 1-Tap Helper Row */}
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-slate-300">
+                <span>
+                  ફોનમાં સૌથી ઝડપી રીત: Pocket Option નો સ્ક્રીનશૉટ લઈ <strong>Copy</strong> કરો → <strong>Paste Chart</strong> દબાવો (1 સેકન્ડમાં લાઈવ રિઝલ્ટ!).
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAutoPasteEnabled((v) => !v)}
+                  className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    autoPasteEnabled
+                      ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                      : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {autoPasteEnabled ? 'Auto-Paste: ON' : 'Auto-Paste: OFF'}
                 </button>
               </div>
 
