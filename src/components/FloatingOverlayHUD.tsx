@@ -319,7 +319,7 @@ export function FloatingOverlayHUD({
           <div>
             <div className="mb-1 flex items-center justify-between text-[10px]">
               <span className={entryPhase === 'ENTRY_OPEN' ? 'text-emerald-300' : 'text-amber-300'}>
-                {entryPhase === 'ENTRY_OPEN' ? 'Entry window left' : 'Next candle opens in'}
+                {entryPhase === 'ENTRY_OPEN' ? 'Entry window left' : 'Next search in'}
               </span>
               <span className="font-mono-tabular font-semibold text-white">
                 {entryPhase === 'ENTRY_OPEN' ? fmt(entrySecondsLeft) : fmt(candleSecondsLeft)}

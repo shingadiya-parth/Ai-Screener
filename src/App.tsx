@@ -20,7 +20,15 @@ import {
   requestSignalNotificationPermission,
   triggerHapticVibration,
 } from './lib/audioAlert';
-import { drawPipHudFrame, isPictureInPictureSupported } from './lib/pipPopup';
+import {
+  drawPipHudFrame,
+  isDocumentPipSupported,
+  isPictureInPictureSupported,
+  mountDocPipWindow,
+  updateDocPipWindow,
+  type DocPipElements,
+  type PipHudSnapshot,
+} from './lib/pipPopup';
 import {
   BINARY_TIMEFRAMES,
   CandleTimeframeTracker,
@@ -42,6 +50,15 @@ type SourceMode = 'idle' | 'screen' | 'camera' | 'upload';
 type CropPreset = 'portrait' | 'landscape' | 'full';
 
 const STORAGE_SIGNALS_KEY = 'candlesense_live_binary_signals_v3';
+const STORAGE_PAIR_KEY = 'candlesense_pair_label_v1';
+
+const CROP_LABELS: Record<CropPreset, string> = {
+  portrait: 'Portrait',
+  landscape: 'Landscape',
+  full: 'Full',
+};
+
+const CROP_ORDER: CropPreset[] = ['portrait', 'landscape', 'full'];
 
 /**
  * Tailored scan regions:
@@ -54,6 +71,17 @@ const CROP_REGIONS: Record<CropPreset, ScanRegion> = {
   landscape: { left: 0.06, top: 0.12, width: 0.80, height: 0.72 },
   full: { left: 0.02, top: 0.08, width: 0.90, height: 0.82 },
 };
+
+function formatMMSS(sec: number): string {
+  const s = Math.max(0, Math.ceil(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+interface DocPipApi {
+  requestWindow: (opts: { width: number; height: number }) => Promise<Window>;
+}
 
 const EMPTY_EVAL: StrategyEvaluation = {
   direction: 'WAIT',
@@ -144,6 +172,15 @@ export default function App() {
   const [pipMessage, setPipMessage] = useState<string | null>(null);
   const [pipActive, setPipActive] = useState(false);
   const [detectedCount, setDetectedCount] = useState(0);
+  const [greenCount, setGreenCount] = useState(0);
+  const [redCount, setRedCount] = useState(0);
+  const [pairLabel, setPairLabel] = useState(() => {
+    try {
+      return localStorage.getItem(STORAGE_PAIR_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [uploadedType, setUploadedType] = useState<'video' | 'image' | null>(null);
   const [pulseKey, setPulseKey] = useState(0);
 
@@ -194,7 +231,22 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pipCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
+  const docPipWinRef = useRef<Window | null>(null);
+  const docPipElsRef = useRef<DocPipElements | null>(null);
   const trackerRef = useRef<CandleTimeframeTracker>(new CandleTimeframeTracker());
+
+  // Always holds latest callbacks for MediaSession & Document PiP button handlers
+  const pipActionsRef = useRef<{
+    setScanning: (v: boolean) => void;
+    toggleScanning: () => void;
+    cycleCrop: () => void;
+    cycleTimeframe: () => void;
+  }>({
+    setScanning: () => {},
+    toggleScanning: () => {},
+    cycleCrop: () => {},
+    cycleTimeframe: () => {},
+  });
 
   // Tracks the locked bar index so a signal fires ONCE inside the valid entry window and clears on cutoff/next bar
   const emittedBarKeyRef = useRef<string | null>(null);
@@ -208,6 +260,14 @@ export default function App() {
       // Ignore
     }
   }, [signals]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_PAIR_KEY, pairLabel);
+    } catch {
+      // Ignore
+    }
+  }, [pairLabel]);
 
   const stopCapture = useCallback(() => {
     if (streamRef.current) {
@@ -229,6 +289,8 @@ export default function App() {
     latestSignalDirRef.current = 'WAIT';
     setUploadedType(null);
     setDetectedCount(0);
+    setGreenCount(0);
+    setRedCount(0);
     setAutoDetectedTf(null);
     setSourceMode('idle');
     setAlertBanner(null);
@@ -318,27 +380,45 @@ export default function App() {
     }
   }, []);
 
-  // 1. Live Screen Capture (auto-selects portrait/landscape crop preset from stream dimensions!)
+  // 1. Live Screen Capture (resilient checks + honest Android Chrome guidance)
   const startScreenScan = useCallback(async () => {
     stopCapture();
     setCaptureError(null);
     setPipMessage(null);
 
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const isAndroid = /Android/i.test(ua);
+
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
       setCaptureError(
-        'Direct Screen Share not supported in this browser. Use Camera Scan or Recording / Photo upload.'
+        'Screen Share માટે HTTPS (secure connection) જરૂરી છે. કૃપા કરીને https:// લિંકથી સાઈટ ખોલો.'
       );
+      return;
+    }
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      if (isAndroid) {
+        setCaptureError(
+          'Android Chrome પોતે વેબસાઈટ માટે Screen Share (getDisplayMedia) બ્લોક કરે છે — આ સાઈટનો બગ નથી. હમણાં માટે Camera Scan, Recording / Photo અપલોડ, અથવા Desktop Chrome/Edge/Firefox વાપરો. (Android પર Pocket Option ની ઉપર સીધી સ્ક્રીન કેપ્ચર ફક્ત નેટિવ Android APK / MediaProjection થી જ શક્ય છે.)'
+        );
+      } else {
+        setCaptureError(
+          'આ બ્રાઉઝર Direct Screen Share સપોર્ટ નથી કરતું. Desktop Chrome/Edge/Firefox, Camera Scan, અથવા Recording / Photo અપલોડ વાપરો.'
+        );
+      }
       return;
     }
 
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 8, max: 12 } },
+        video: true,
         audio: false,
       });
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
-      track.addEventListener('ended', () => stopCapture());
+      if (track) {
+        track.addEventListener('ended', () => stopCapture());
+      }
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
@@ -352,8 +432,17 @@ export default function App() {
       setSourceMode('screen');
       setScanning(true);
     } catch (err) {
+      const errName = err instanceof Error ? err.name : '';
       const msg = err instanceof Error ? err.message : String(err);
-      setCaptureError(`Screen capture failed (${msg}). Try Camera Scan or Recording / Photo.`);
+      if (errName === 'NotAllowedError') {
+        setCaptureError('Screen Share પરમિશન રદ થઈ. ફરી પ્રયાસ કરો અથવા Camera Scan / Recording અપલોડ વાપરો.');
+      } else if (errName === 'NotSupportedError' || isAndroid) {
+        setCaptureError(
+          `આ Android બ્રાઉઝર Screen Share નથી આપતું (${msg}). Camera Scan, Recording / Photo અપલોડ, અથવા Desktop Chrome/Edge/Firefox વાપરો.`
+        );
+      } else {
+        setCaptureError(`Screen capture નિષ્ફળ (${msg}). Camera Scan અથવા Recording / Photo અપલોડ વાપરો.`);
+      }
     }
   }, [stopCapture]);
 
@@ -403,8 +492,12 @@ export default function App() {
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       const region = CROP_REGIONS[preset];
       const scanned = scanCanvasForCandles(canvas, region);
+      const greens = scanned.candles.filter((c) => c.close >= c.open).length;
+      const reds = scanned.candles.length - greens;
       setDetectedTheme(scanned.theme);
       setDetectedCount(scanned.boxes.length);
+      setGreenCount(greens);
+      setRedCount(reds);
 
       if (showBoxes) {
         drawBoxesAndRegion(ctx, canvas.width, canvas.height, scanned.boxes, region);
@@ -497,8 +590,12 @@ export default function App() {
 
       const region = CROP_REGIONS[cropPreset];
       const scanned = scanCanvasForCandles(canvas, region);
+      const greens = scanned.candles.filter((c) => c.close >= c.open).length;
+      const reds = scanned.candles.length - greens;
       setDetectedTheme(scanned.theme);
       setDetectedCount(scanned.boxes.length);
+      setGreenCount(greens);
+      setRedCount(reds);
 
       if (showBoxes) {
         drawBoxesAndRegion(ctx, canvas.width, canvas.height, scanned.boxes, region);
@@ -605,41 +702,129 @@ export default function App() {
     uploadedType,
   ]);
 
-  // Keep Picture-in-Picture floating popup synced in real time
+  const cycleCrop = useCallback(() => {
+    setCropPreset((prev) => CROP_ORDER[(CROP_ORDER.indexOf(prev) + 1) % CROP_ORDER.length]);
+  }, []);
+
+  const cycleTimeframe = useCallback(() => {
+    const all: TimeframeSelection[] = ['auto', ...BINARY_TIMEFRAMES];
+    setTfSelection((prev) => all[(all.indexOf(prev) + 1) % all.length]);
+  }, []);
+
+  // Keep latest callbacks accessible to MediaSession & Document PiP listeners
+  pipActionsRef.current = {
+    setScanning,
+    toggleScanning: () => setScanning((s) => !s),
+    cycleCrop,
+    cycleTimeframe,
+  };
+
+  // Register Android Video PiP MediaSession action handlers once while active
   useEffect(() => {
-    if (!pipCanvasRef.current) return;
-    drawPipHudFrame(pipCanvasRef.current, {
-      scanning: sourceMode !== 'idle' && scanning,
-      timeframeLabel: timeframeBadge,
-      entryPhase: sourceMode === 'idle' ? 'ENTRY_OPEN' : entryPhase,
-      entrySecondsLeft,
-      candleSecondsLeft,
-      signalDirection: evaluation.direction,
-      strategyName: evaluation.strategyName,
-      signalReason: evaluation.reason,
-      confidence: evaluation.confidence,
-      progressRatio,
-      detectedCount,
-      signals,
-    });
-  }, [
-    candleSecondsLeft,
+    if (!pipActive || typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const trySet = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Unsupported action on this browser
+      }
+    };
+    trySet('play', () => pipActionsRef.current.setScanning(true));
+    trySet('pause', () => pipActionsRef.current.setScanning(false));
+    trySet('previoustrack', () => pipActionsRef.current.cycleCrop());
+    trySet('nexttrack', () => pipActionsRef.current.cycleTimeframe());
+
+    return () => {
+      trySet('play', null);
+      trySet('pause', null);
+      trySet('previoustrack', null);
+      trySet('nexttrack', null);
+    };
+  }, [pipActive]);
+
+  // Build unified snapshot for both Video PiP canvas & Desktop Document PiP window
+  const currentPipSnapshot: PipHudSnapshot = {
+    sourceActive: sourceMode !== 'idle',
+    scanning: sourceMode !== 'idle' && scanning,
+    chartVisible: detectedCount >= 4,
     detectedCount,
-    entryPhase,
+    greenCount,
+    redCount,
+    theme: detectedTheme,
+    marketRegime: evaluation.marketRegime,
+    pairLabel: pairLabel.trim(),
+    timeframeLabel: timeframeBadge,
+    cropLabel: CROP_LABELS[cropPreset],
+    entryPhase: sourceMode === 'idle' ? 'ENTRY_OPEN' : entryPhase,
     entrySecondsLeft,
-    evaluation.confidence,
-    evaluation.direction,
-    evaluation.reason,
-    evaluation.strategyName,
+    candleSecondsLeft,
+    signalDirection: evaluation.direction,
+    strategyName: evaluation.strategyName,
+    signalReason: evaluation.reason,
+    confidence: evaluation.confidence,
     progressRatio,
-    scanning,
     signals,
-    sourceMode,
-    timeframeBadge,
-  ]);
+  };
+
+  // Keep Video PiP canvas, Document PiP window, and Android MediaSession metadata synced live
+  useEffect(() => {
+    if (pipCanvasRef.current) {
+      drawPipHudFrame(pipCanvasRef.current, currentPipSnapshot);
+    }
+    if (docPipElsRef.current) {
+      updateDocPipWindow(docPipElsRef.current, currentPipSnapshot);
+    }
+    if (pipActive && typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.playbackState = currentPipSnapshot.scanning ? 'playing' : 'paused';
+        if (typeof MediaMetadata !== 'undefined') {
+          const titleBase = currentPipSnapshot.pairLabel
+            ? `CandleSense · ${currentPipSnapshot.pairLabel}`
+            : 'CandleSense AI';
+          const statusPart = !currentPipSnapshot.sourceActive
+            ? 'Idle'
+            : !currentPipSnapshot.chartVisible
+            ? `No Chart (${currentPipSnapshot.detectedCount} bars)`
+            : currentPipSnapshot.entryPhase === 'CUTOFF'
+            ? `Cutoff · Next ${formatMMSS(currentPipSnapshot.candleSecondsLeft)}`
+            : currentPipSnapshot.signalDirection === 'WAIT'
+            ? `Reading · ${currentPipSnapshot.detectedCount} bars (${currentPipSnapshot.greenCount}G/${currentPipSnapshot.redCount}R)`
+            : `${currentPipSnapshot.signalDirection} ${Math.round(currentPipSnapshot.confidence)}%`;
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: titleBase,
+            artist: statusPart,
+            album: `${currentPipSnapshot.timeframeLabel} · Area: ${currentPipSnapshot.cropLabel}`,
+          });
+        }
+      } catch {
+        // Ignore MediaMetadata errors on older browsers
+      }
+    }
+  });
+
+  // Clean up any open Document PiP window on unmount
+  useEffect(() => {
+    return () => {
+      if (docPipWinRef.current && !docPipWinRef.current.closed) {
+        docPipWinRef.current.close();
+      }
+    };
+  }, []);
 
   const handleTogglePip = useCallback(async () => {
     setPipMessage(null);
+
+    // Close open Document PiP window if active
+    if (docPipWinRef.current && !docPipWinRef.current.closed) {
+      docPipWinRef.current.close();
+      docPipWinRef.current = null;
+      docPipElsRef.current = null;
+      setPipActive(false);
+      return;
+    }
+
+    // Close open Video PiP if active
     if (document.pictureInPictureElement) {
       try {
         await document.exitPictureInPicture();
@@ -650,8 +835,41 @@ export default function App() {
       return;
     }
 
+    // 1. Desktop Chrome/Edge interactive Document PiP (real clickable HTML controls!)
+    if (isDocumentPipSupported()) {
+      try {
+        const docPip = (window as unknown as { documentPictureInPicture: DocPipApi })
+          .documentPictureInPicture;
+        const pipWin = await docPip.requestWindow({ width: 350, height: 295 });
+        docPipWinRef.current = pipWin;
+        const els = mountDocPipWindow(pipWin, {
+          onToggleScanning: () => pipActionsRef.current.toggleScanning(),
+          onCycleCrop: () => pipActionsRef.current.cycleCrop(),
+          onCycleTimeframe: () => pipActionsRef.current.cycleTimeframe(),
+        });
+        docPipElsRef.current = els;
+        updateDocPipWindow(els, currentPipSnapshot);
+        setPipActive(true);
+        pipWin.addEventListener(
+          'pagehide',
+          () => {
+            docPipWinRef.current = null;
+            docPipElsRef.current = null;
+            setPipActive(false);
+          },
+          { once: true }
+        );
+        return;
+      } catch {
+        // Fall through to Video PiP + MediaSession
+      }
+    }
+
+    // 2. Android Chrome Video PiP + MediaSession hardware buttons (|<< Area, Play/Pause, >>| TF)
     if (!isPictureInPictureSupported()) {
-      setPipMessage('Floating PiP is not supported in this browser. Turn on Alerts for OS signal banners.');
+      setPipMessage(
+        'આ બ્રાઉઝરમાં Floating PiP સપોર્ટ નથી. લાઈવ અલર્ટ માટે ઉપરથી Alerts (sound + vibration) ચાલુ કરો.'
+      );
       return;
     }
 
@@ -660,44 +878,20 @@ export default function App() {
     if (!pCanvas || !pVideo) return;
 
     try {
-      drawPipHudFrame(pCanvas, {
-        scanning: sourceMode !== 'idle' && scanning,
-        timeframeLabel: timeframeBadge,
-        entryPhase: sourceMode === 'idle' ? 'ENTRY_OPEN' : entryPhase,
-        entrySecondsLeft,
-        candleSecondsLeft,
-        signalDirection: evaluation.direction,
-        strategyName: evaluation.strategyName,
-        signalReason: evaluation.reason,
-        confidence: evaluation.confidence,
-        progressRatio,
-        detectedCount,
-        signals,
-      });
+      drawPipHudFrame(pCanvas, currentPipSnapshot);
       const stream = pCanvas.captureStream(5);
       pVideo.srcObject = stream;
       await pVideo.play();
       await pVideo.requestPictureInPicture();
       setPipActive(true);
+      setPipMessage(
+        'Popup ખુલી ગયું! પોપઅપ પર |<< થી Scan Area, Play/Pause થી Scan અને >>| થી Timeframe Chrome ખોલ્યા વગર બદલો.'
+      );
       pVideo.addEventListener('leavepictureinpicture', () => setPipActive(false), { once: true });
     } catch {
-      setPipMessage('Popup blocked. Turn on Alerts for live sound + vibration notifications.');
+      setPipMessage('Popup બ્લોક થયું. લાઈવ sound + vibration માટે Alerts ચાલુ કરો.');
     }
-  }, [
-    candleSecondsLeft,
-    detectedCount,
-    entryPhase,
-    entrySecondsLeft,
-    evaluation.confidence,
-    evaluation.direction,
-    evaluation.reason,
-    evaluation.strategyName,
-    progressRatio,
-    scanning,
-    signals,
-    sourceMode,
-    timeframeBadge,
-  ]);
+  }, [currentPipSnapshot]);
 
   const handleResetStats = () => {
     setSignals([]);
@@ -706,11 +900,6 @@ export default function App() {
     } catch {
       // Ignore
     }
-  };
-
-  const cycleTimeframe = () => {
-    const all: TimeframeSelection[] = ['auto', ...BINARY_TIMEFRAMES];
-    setTfSelection(all[(all.indexOf(tfSelection) + 1) % all.length]);
   };
 
   const activeEntrySec = getEntryWindowSeconds(activeTf);
@@ -943,35 +1132,70 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Pocket Option Crop & Entry Rule Strip */}
-              {sourceMode !== 'idle' && (
-                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5 text-xs">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-slate-400">Scan Area:</span>
-                    {([
-                      ['portrait', 'Portrait App'],
-                      ['landscape', 'Landscape'],
-                      ['full', 'Full'],
-                    ] as [CropPreset, string][]).map(([preset, label]) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setCropPreset(preset)}
-                        className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                          cropPreset === preset
-                            ? 'bg-slate-700 text-white'
-                            : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="font-mono-tabular text-[11px] text-slate-400">
-                    {detectedTheme === 'light' ? 'Light theme' : 'Dark theme'} · Entry window: first {activeEntrySec}s of {activeTf}
-                  </div>
+              {/* Optional Pair Tag + Pocket Option Crop & Entry Rule Strip */}
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-slate-400">
+                    <span>Pair:</span>
+                    <input
+                      type="text"
+                      value={pairLabel}
+                      onChange={(e) => setPairLabel(e.target.value.slice(0, 20))}
+                      placeholder="e.g. AUD/CAD OTC"
+                      maxLength={20}
+                      className="font-mono-tabular w-[138px] rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                    />
+                  </label>
+
+                  {sourceMode !== 'idle' && (
+                    <div className="flex items-center gap-1">
+                      <span className="text-slate-400">Area:</span>
+                      {([
+                        ['portrait', 'Portrait'],
+                        ['landscape', 'Landscape'],
+                        ['full', 'Full'],
+                      ] as [CropPreset, string][]).map(([preset, label]) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setCropPreset(preset)}
+                          className={`rounded-md px-2 py-1 font-medium transition-colors ${
+                            cropPreset === preset
+                              ? 'bg-slate-700 text-white'
+                              : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
+
+                {sourceMode !== 'idle' && (
+                  <div className="font-mono-tabular flex flex-wrap items-center gap-2 text-[11px]">
+                    <span
+                      className={`font-semibold ${
+                        detectedCount >= 4 ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {detectedCount >= 4
+                        ? `READING · ${detectedCount} bars (${greenCount}G/${redCount}R)`
+                        : `CHART NOT FOUND (${detectedCount} bars)`}
+                    </span>
+                    <span className="text-slate-500">·</span>
+                    <span className="text-slate-300">
+                      {detectedTheme === 'light' ? 'Light' : 'Dark'}
+                    </span>
+                    <span className="text-slate-500">·</span>
+                    <span className={entryPhase === 'ENTRY_OPEN' ? 'text-emerald-300' : 'text-amber-300'}>
+                      {entryPhase === 'ENTRY_OPEN'
+                        ? `OPEN ${formatMMSS(entrySecondsLeft)}`
+                        : `NEXT SEARCH IN ${formatMMSS(candleSecondsLeft)}`}
+                    </span>
+                  </div>
+                )}
+              </div>
 
               {captureError && (
                 <div className="mt-3 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-amber-100">
@@ -1087,7 +1311,9 @@ export default function App() {
                         entryPhase === 'ENTRY_OPEN' ? 'text-emerald-300' : 'text-amber-300'
                       }`}
                     >
-                      {entryPhase === 'ENTRY_OPEN' ? 'ENTRY OPEN' : 'CUTOFF'}
+                      {entryPhase === 'ENTRY_OPEN'
+                        ? `ENTRY OPEN · ${formatMMSS(entrySecondsLeft)}`
+                        : `CUTOFF · NEXT IN ${formatMMSS(candleSecondsLeft)}`}
                     </span>
                   </div>
                   <div className="font-mono-tabular mt-3 grid grid-cols-3 gap-2 text-center">
